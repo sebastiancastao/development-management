@@ -8,6 +8,7 @@ export interface InvoiceItem {
   quantity: number;
   rate: number;
   amount: number;
+  taskId?: string;
 }
 
 export interface Invoice {

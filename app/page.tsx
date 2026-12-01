@@ -155,7 +155,7 @@ function TaskErrorBanner({ message, onDismiss }: { message: string; onDismiss: (
 }
 
 export default function Home() {
-  const [view, setView] = useState<'tasks' | 'ready-to-test' | 'invoices'>('tasks');
+  const [view, setView] = useState<'tasks' | 'ready-to-test' | 'invoices' | 'cycles'>('tasks');
 
   // --- Tasks state ---
   const [tasks, setTasks] = useState<Task[]>([]);
@@ -179,8 +179,11 @@ export default function Home() {
 
   // --- Cycles state ---
   const [cycles, setCycles] = useState<Cycle[]>([]);
+  const [cyclesLoading, setCyclesLoading] = useState(true);
+  const [cyclesFetchError, setCyclesFetchError] = useState<string | null>(null);
   const [showEndCycleModal, setShowEndCycleModal] = useState(false);
   const [expandedCycles, setExpandedCycles] = useState<Set<string>>(new Set());
+  const [reopeningCycleId, setReopeningCycleId] = useState<string | null>(null);
 
   useEffect(() => {
     const saved = localStorage.getItem('dev-manager-hourly-rate');
@@ -208,6 +211,7 @@ export default function Home() {
         .order('ended_at', { ascending: false });
 
       if (!error && data) {
+        const remoteIds = new Set(data.map((row: Record<string, unknown>) => row.id as string));
         const remoteCycles = data.map((row: Record<string, unknown>) => ({
           id: row.id as string,
           label: row.label as string,
@@ -215,10 +219,50 @@ export default function Home() {
           totalMinutes: row.total_minutes as number,
           snapshot: (row.snapshot as CycleEntry[]) ?? [],
         }));
-        const merged = mergeCycles(remoteCycles, localCycles);
+
+        // Upload any local cycles that aren't in Supabase yet
+        const localOnlyCycles = localCycles.filter((c) => !remoteIds.has(c.id));
+        let uploadedCycles: Cycle[] = [];
+        if (localOnlyCycles.length > 0) {
+          const { data: inserted } = await supabase
+            .from('cycles')
+            .insert(
+              localOnlyCycles.map((c) => ({
+                label: c.label,
+                total_minutes: c.totalMinutes,
+                snapshot: c.snapshot,
+                ended_at: c.endedAt,
+              }))
+            )
+            .select();
+          if (inserted) {
+            uploadedCycles = inserted.map((row: Record<string, unknown>) => ({
+              id: row.id as string,
+              label: row.label as string,
+              endedAt: row.ended_at as string,
+              totalMinutes: row.total_minutes as number,
+              snapshot: (row.snapshot as CycleEntry[]) ?? [],
+            }));
+          }
+        }
+
+        const merged = mergeCycles([...remoteCycles, ...uploadedCycles], localCycles.filter((c) => remoteIds.has(c.id)));
         setCycles(merged);
         writeLocalCycles(merged);
+      } else if (error) {
+        const isTableMissing =
+          error.code === '42P01' ||
+          error.message?.includes('relation "cycles" does not exist') ||
+          error.message?.includes('Could not find the table') ||
+          error.message?.includes('schema cache');
+        setCyclesFetchError(
+          isTableMissing
+            ? 'table_missing'
+            : error.message ?? 'Could not load cycles from server.'
+        );
       }
+
+      setCyclesLoading(false);
     }
     fetchCycles();
   }, []);
@@ -288,6 +332,38 @@ export default function Home() {
     if (error) {
       console.warn(formatSupabaseError(error, 'cycles'));
     }
+  }
+
+  async function reopenCycle(cycle: Cycle) {
+    // Restore each snapshot entry's time back onto the matching task
+    const taskMap = new Map(tasks.map((t) => [t.id, t]));
+    const updates = cycle.snapshot
+      .map((entry) => ({ task: taskMap.get(entry.taskId), entry }))
+      .filter((x): x is { task: Task; entry: typeof x.entry } => x.task != null);
+
+    await Promise.all(
+      updates.map(({ task, entry }) =>
+        supabase
+          .from('tasks')
+          .update({ time_spent: (task.timeSpent ?? 0) + entry.timeSpent })
+          .eq('id', task.id)
+      )
+    );
+
+    setTasks((prev) =>
+      prev.map((t) => {
+        const match = updates.find((u) => u.task.id === t.id);
+        return match ? { ...t, timeSpent: (t.timeSpent ?? 0) + match.entry.timeSpent } : t;
+      })
+    );
+
+    await supabase.from('cycles').delete().eq('id', cycle.id);
+    setCycles((prev) => {
+      const next = prev.filter((c) => c.id !== cycle.id);
+      writeLocalCycles(next);
+      return next;
+    });
+    setReopeningCycleId(null);
   }
 
   function toggleCycle(id: string) {
@@ -617,6 +693,29 @@ export default function Home() {
     };
   }, [tasks]);
 
+  // Map taskId → most recent cycle it appeared in
+  const taskToCycle = useMemo(() => {
+    const map = new Map<string, Cycle>();
+    // cycles are sorted newest-first; iterate reversed so newest wins
+    for (const cycle of [...cycles].reverse()) {
+      for (const entry of cycle.snapshot) {
+        map.set(entry.taskId, cycle);
+      }
+    }
+    return map;
+  }, [cycles]);
+
+  // Map taskId → invoice number
+  const taskToInvoice = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const inv of invoices) {
+      for (const item of inv.items) {
+        if (item.taskId) map.set(item.taskId, inv.invoiceNumber);
+      }
+    }
+    return map;
+  }, [invoices]);
+
   return (
     <div className="min-h-screen bg-gray-50">
       {/* Header */}
@@ -653,6 +752,19 @@ export default function Home() {
                 }`}
               >
                 Invoices
+              </button>
+              <button
+                onClick={() => setView('cycles')}
+                className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-sm font-medium transition-colors ${
+                  view === 'cycles' ? 'bg-violet-50 text-violet-700' : 'text-gray-500 hover:text-gray-700 hover:bg-gray-100'
+                }`}
+              >
+                Cycles
+                {cycles.length > 0 && (
+                  <span className="inline-flex items-center justify-center h-4 min-w-4 px-1 rounded-full bg-violet-500 text-white text-xs font-bold">
+                    {cycles.length}
+                  </span>
+                )}
               </button>
             </nav>
           </div>
@@ -729,6 +841,18 @@ export default function Home() {
                             ? `${Math.floor(task.timeSpent / 60)}h ${task.timeSpent % 60 > 0 ? `${task.timeSpent % 60}m` : ''}`.trim()
                             : `${task.timeSpent}m`}
                         </p>
+                      )}
+                      {taskToCycle.has(task.id) && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-700">
+                          <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
+                          {taskToCycle.get(task.id)!.label}
+                        </span>
+                      )}
+                      {taskToInvoice.has(task.id) && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700">
+                          <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
+                          {taskToInvoice.get(task.id)}
+                        </span>
                       )}
                     </div>
                   </div>
@@ -1060,6 +1184,18 @@ export default function Home() {
                               : `${task.timeSpent}m`}
                           </p>
                         )}
+                        {taskToCycle.has(task.id) && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-violet-100 px-2 py-0.5 text-xs font-medium text-violet-700">
+                            <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" /></svg>
+                            {taskToCycle.get(task.id)!.label}
+                          </span>
+                        )}
+                        {taskToInvoice.has(task.id) && (
+                          <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700">
+                            <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
+                            {taskToInvoice.get(task.id)}
+                          </span>
+                        )}
                       </div>
 
                       {/* Attachments toggle */}
@@ -1133,10 +1269,45 @@ export default function Home() {
           </div>
         )}
 
-        {/* Cycle History */}
-        {cycles.length > 0 && (
-          <div>
-            <h2 className="text-sm font-semibold text-gray-500 uppercase tracking-wide mb-3">Cycle History</h2>
+      </main>}
+
+      {/* Cycles View */}
+      {view === 'cycles' && (
+        <main className="max-w-4xl mx-auto px-4 sm:px-6 py-6 space-y-4">
+          {cyclesFetchError === 'table_missing' && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800 space-y-2">
+              <p className="font-medium">Step 1 — Create the cycles table in Supabase SQL Editor:</p>
+              <pre className="bg-amber-100 rounded-lg px-3 py-2 text-xs overflow-x-auto text-amber-900 select-all">{`create table if not exists cycles (
+  id uuid primary key default gen_random_uuid(),
+  label text not null,
+  total_minutes integer not null default 0,
+  snapshot jsonb not null default '[]',
+  ended_at timestamptz not null default now()
+);`}</pre>
+              <p className="font-medium">Step 2 — Open your <span className="underline">production URL</span> in the browser</p>
+              <p className="text-amber-700 text-xs">Your existing cycles are stored only in that browser&apos;s local storage. Opening the production URL will automatically upload them to Supabase, then they&apos;ll appear here too.</p>
+            </div>
+          )}
+          {cyclesFetchError && cyclesFetchError !== 'table_missing' && (
+            <div className="rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700">
+              Could not load cycles from server: {cyclesFetchError}
+            </div>
+          )}
+          {cyclesLoading ? (
+            <div className="flex justify-center py-20">
+              <div className="h-8 w-8 animate-spin rounded-full border-4 border-violet-600 border-t-transparent" />
+            </div>
+          ) : cycles.length === 0 ? (
+            <div className="flex flex-col items-center justify-center py-20 text-center">
+              <div className="rounded-full bg-violet-50 p-5 mb-4">
+                <svg className="h-8 w-8 text-violet-400" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
+                </svg>
+              </div>
+              <p className="text-gray-600 font-medium">No cycles yet</p>
+              <p className="text-sm text-gray-400 mt-1">End a cycle from the Tasks view to record a snapshot</p>
+            </div>
+          ) : (
             <div className="space-y-2">
               {cycles.map((cycle) => {
                 const expanded = expandedCycles.has(cycle.id);
@@ -1152,19 +1323,43 @@ export default function Home() {
                       <div className="flex items-center gap-3">
                         <div className="rounded-lg bg-violet-100 p-1.5">
                           <svg className="h-3.5 w-3.5 text-violet-600" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 8v4l3 3m6-3a9 9 0 11-18 0 9 9 0 0118 0z" />
+                            <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15" />
                           </svg>
                         </div>
                         <div>
                           <p className="text-sm font-medium text-gray-900">{cycle.label}</p>
                           <p className="text-xs text-gray-400">
                             {new Date(cycle.endedAt).toLocaleDateString('en-US', { month: 'short', day: 'numeric', year: 'numeric' })}
-                            {' - '}{cycle.snapshot.length} task{cycle.snapshot.length !== 1 ? 's' : ''}
+                            {' · '}{cycle.snapshot.length} task{cycle.snapshot.length !== 1 ? 's' : ''}
                           </p>
                         </div>
                       </div>
-                      <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-2">
                         <span className="text-sm font-bold text-violet-600">{timeLabel}</span>
+                        {reopeningCycleId === cycle.id ? (
+                          <div className="flex items-center gap-1.5" onClick={(e) => e.stopPropagation()}>
+                            <span className="text-xs text-gray-500">Restore time to tasks?</span>
+                            <button
+                              onClick={() => reopenCycle(cycle)}
+                              className="rounded-lg bg-amber-500 px-2.5 py-1 text-xs font-medium text-white hover:bg-amber-600 transition-colors"
+                            >
+                              Yes, reopen
+                            </button>
+                            <button
+                              onClick={() => setReopeningCycleId(null)}
+                              className="rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-500 hover:bg-gray-50 transition-colors"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <button
+                            onClick={(e) => { e.stopPropagation(); setReopeningCycleId(cycle.id); }}
+                            className="rounded-lg border border-gray-200 px-2.5 py-1 text-xs font-medium text-gray-500 hover:bg-gray-50 hover:text-amber-600 hover:border-amber-300 transition-colors"
+                          >
+                            Reopen
+                          </button>
+                        )}
                         <svg className={`h-4 w-4 text-gray-400 transition-transform ${expanded ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
                           <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
                         </svg>
@@ -1176,9 +1371,21 @@ export default function Home() {
                           const eh = Math.floor(entry.timeSpent / 60);
                           const em = entry.timeSpent % 60;
                           const entryTime = entry.timeSpent < 60 ? `${entry.timeSpent}m` : em > 0 ? `${eh}h ${em}m` : `${eh}h`;
+                          const invoiceNum = taskToInvoice.get(entry.taskId);
                           return (
-                            <div key={entry.taskId} className="flex items-center justify-between px-4 py-2.5">
-                              <span className="text-sm text-gray-700 truncate flex-1 mr-4">{entry.taskName}</span>
+                            <div key={entry.taskId} className="flex items-center gap-3 px-4 py-2.5">
+                              <span className="text-sm text-gray-700 truncate flex-1">{entry.taskName}</span>
+                              {entry.category && (
+                                <span className={`inline-flex items-center rounded-full px-2 py-0.5 text-xs font-medium flex-shrink-0 ${CATEGORY_STYLES[entry.category]}`}>
+                                  {CATEGORY_LABELS[entry.category]}
+                                </span>
+                              )}
+                              {invoiceNum && (
+                                <span className="inline-flex items-center gap-1 rounded-full bg-emerald-100 px-2 py-0.5 text-xs font-medium text-emerald-700 flex-shrink-0">
+                                  <svg className="h-3 w-3" fill="none" viewBox="0 0 24 24" stroke="currentColor"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" /></svg>
+                                  {invoiceNum}
+                                </span>
+                              )}
                               <span className="text-xs font-medium text-violet-600 flex-shrink-0">{entryTime}</span>
                             </div>
                           );
@@ -1189,9 +1396,9 @@ export default function Home() {
                 );
               })}
             </div>
-          </div>
-        )}
-      </main>}
+          )}
+        </main>
+      )}
 
       {/* Form Modal */}
       {showForm && (
@@ -1212,6 +1419,7 @@ export default function Home() {
           nextInvoiceNumber={nextInvoiceNumber}
           tasks={tasks}
           defaultHourlyRate={defaultRate}
+          existingInvoices={invoices.filter((inv) => inv.id !== editingInvoice?.id)}
         />
       )}
 

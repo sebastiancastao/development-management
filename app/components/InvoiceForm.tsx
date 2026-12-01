@@ -10,6 +10,7 @@ interface InvoiceFormProps {
   nextInvoiceNumber?: string;
   tasks?: Task[];
   defaultHourlyRate?: string;
+  existingInvoices?: Invoice[];
 }
 
 const emptyItem = (): InvoiceItem => ({ description: '', quantity: 1, rate: 0, amount: 0 });
@@ -29,7 +30,7 @@ function formatTime(minutes: number) {
   return m > 0 ? `${h}h ${m}m` : `${h}h`;
 }
 
-export default function InvoiceForm({ onSubmit, onClose, initialInvoice, nextInvoiceNumber, tasks = [], defaultHourlyRate = '' }: InvoiceFormProps) {
+export default function InvoiceForm({ onSubmit, onClose, initialInvoice, nextInvoiceNumber, tasks = [], defaultHourlyRate = '', existingInvoices = [] }: InvoiceFormProps) {
   const [invoiceNumber, setInvoiceNumber] = useState('');
   const [clientName, setClientName] = useState('');
   const [clientEmail, setClientEmail] = useState('');
@@ -65,6 +66,17 @@ export default function InvoiceForm({ onSubmit, onClose, initialInvoice, nextInv
   const availableTasks = useMemo(() => {
     return tasks.filter((t) => t.timeSpent != null && t.timeSpent > 0);
   }, [tasks]);
+
+  // Map taskId -> invoice number for tasks already claimed by another invoice
+  const claimedByInvoice = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const inv of existingInvoices) {
+      for (const item of inv.items) {
+        if (item.taskId) map.set(item.taskId, inv.invoiceNumber);
+      }
+    }
+    return map;
+  }, [existingInvoices]);
 
   const total = items.reduce((sum, item) => sum + item.amount, 0);
   const totalBillingMinutes = availableTasks
@@ -118,6 +130,7 @@ export default function InvoiceForm({ onSubmit, onClose, initialInvoice, nextInv
         quantity: qty,
         rate,
         amount: Math.round(qty * rate * 100) / 100,
+        taskId: t.id,
       };
     });
     setItems((prev) => {
@@ -329,11 +342,16 @@ export default function InvoiceForm({ onSubmit, onClose, initialInvoice, nextInv
                         const checked = selectedTaskIds.has(task.id);
                         const hours = minutesToHours(task.timeSpent!);
                         const rate = parseFloat(hourlyRate) || 0;
+                        const claimedBy = claimedByInvoice.get(task.id);
                         return (
                           <label
                             key={task.id}
                             className={`flex items-center gap-3 rounded-lg px-3 py-2 cursor-pointer transition-colors ${
-                              checked ? 'bg-blue-50 border border-blue-200' : 'bg-gray-50 border border-transparent hover:bg-gray-100'
+                              checked
+                                ? 'bg-blue-50 border border-blue-200'
+                                : claimedBy
+                                ? 'bg-amber-50 border border-amber-200 hover:bg-amber-100'
+                                : 'bg-gray-50 border border-transparent hover:bg-gray-100'
                             }`}
                           >
                             <input
@@ -343,6 +361,11 @@ export default function InvoiceForm({ onSubmit, onClose, initialInvoice, nextInv
                               className="h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
                             />
                             <span className="flex-1 min-w-0 text-sm text-gray-700 truncate">{task.name}</span>
+                            {claimedBy && (
+                              <span className="text-xs text-amber-600 font-medium whitespace-nowrap flex-shrink-0 bg-amber-100 rounded px-1.5 py-0.5">
+                                {claimedBy}
+                              </span>
+                            )}
                             <span className="text-xs text-violet-600 font-medium whitespace-nowrap flex-shrink-0">
                               {formatTime(task.timeSpent!)}
                             </span>
